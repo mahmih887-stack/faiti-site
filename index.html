@@ -26,6 +26,17 @@ input:focus,select:focus{outline:none;border-color:#f5a300}
 .msg.err{display:block;background:#ffe9e7;color:#9c2a1f}
 .msg.ok{display:block;background:#e6f6ea;color:#1c6b32}
 .msg.info{display:block;background:#e8f0fb;color:#24477d}
+.msg.warn{display:block;background:#fff4d6;color:#7a4b00;border:1px solid #f5c95c}
+.msg a{color:inherit;font-weight:600}
+.hint{font-size:13px;margin-top:6px;min-height:18px}
+.hint.ok{color:#1c6b32}
+.hint.err{color:#9c2a1f}
+.hint.wait{color:#6b7c9a}
+.status .oid{font-size:13px;color:#6b7c9a;margin-top:6px}
+.status .err{color:#9c2a1f}
+.status .ok{color:#1c6b32}
+.status .msg{text-align:left}
+.link-btn{display:inline-block;margin-top:12px;background:none;border:none;color:#24477d;text-decoration:underline;font-size:15px;cursor:pointer}
 .small{font-size:13px;color:#6b7c9a;margin-top:6px}
 .status{margin-top:20px;text-align:center}
 .status a{color:#24477d}
@@ -45,6 +56,7 @@ footer{text-align:center;color:#6b7c9a;font-size:13px;margin-top:30px}
 <label for="user">Username получателя в Telegram</label>
 <input id="user" placeholder="@username" autocomplete="off">
 <div class="small">Только латиница, цифры и «_», от 4 до 32 символов</div>
+<div class="hint" id="userHint" aria-live="polite"></div>
 
 <label for="qty">Количество звёзд (от 50 до 10000)</label>
 <input id="qty" type="number" min="50" max="10000" value="100">
@@ -59,118 +71,301 @@ footer{text-align:center;color:#6b7c9a;font-size:13px;margin-top:30px}
 <select id="method"><option value="">Загрузка...</option></select>
 
 <button class="btn" id="pay">Перейти к оплате</button>
-<div class="msg" id="msg"></div>
+<div class="msg" id="msg" role="status" aria-live="polite"></div>
 </div>
 
 <div class="card status" id="statusCard" style="display:none;margin-top:18px">
-<div id="statusText">Проверяем оплату...</div>
+<div id="statusText" aria-live="polite">Проверяем оплату...</div>
+<div class="oid" id="statusOrder"></div>
+<div id="statusExtra"></div>
 </div>
 
 <footer>Faiti Stars — независимый сервис, не связан с компанией Telegram.</footer>
 </div>
 
 <script>
-const API = "/.netlify/functions/api";
+// Контакт поддержки (например, https://t.me/your_support). Если пусто — показывается только текст.
+const SUPPORT_URL = "";
+const POLL_MS = 7000;        // опрос статуса: раз в 7 секунд
+const POLL_SLOW_MS = 10000;  // при 429/502/503 — реже
 const $ = (id) => document.getElementById(id);
 const msg = $("msg");
+const USERNAME_RE = /^[A-Za-z0-9_]{4,32}$/;
 
-function show(text, type) { msg.className = "msg " + type; msg.textContent = text; }
-function clearMsg() { msg.className = "msg"; msg.textContent = ""; }
-
-async function api(action, method, data, extra) {
-const url = API + "?action=" + action + (extra || "");
-const res = await fetch(url, {
-method,
-headers: { "Content-Type": "application/json" },
-body: data ? JSON.stringify(data) : undefined,
-});
-let json = {};
-try { json = await res.json(); } catch (e) {}
-if (!res.ok) throw new Error(json.detail || "Ошибка " + res.status);
-return json;
+function supportNode(prefix) {
+  const span = document.createElement("span");
+  span.append(prefix || "Напишите в поддержку");
+  if (SUPPORT_URL) {
+    span.append(": ");
+    const a = document.createElement("a");
+    a.href = SUPPORT_URL; a.target = "_blank"; a.rel = "noopener";
+    a.textContent = "связаться с поддержкой";
+    span.append(a);
+  }
+  span.append(".");
+  return span;
 }
 
+function show(text, type, withSupport) {
+  msg.className = "msg " + type;
+  msg.textContent = text;
+  if (withSupport) { msg.append(" "); msg.append(supportNode()); }
+}
+function clearMsg() { msg.className = "msg"; msg.textContent = ""; }
+
+class ApiError extends Error {
+  constructor(status, detail, retryAfter) {
+    super(errorText(status, detail, retryAfter));
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+function errorText(status, detail, retryAfter) {
+  switch (status) {
+    case 400: return detail ? "Проверьте данные: " + detail : "Проверьте введённые данные и попробуйте снова.";
+    case 429: {
+      const sec = parseInt(retryAfter, 10);
+      return "Слишком много запросов. Подождите" + (sec > 0 ? " " + sec + " сек." : " немного") + " и попробуйте снова.";
+    }
+    case 502: return "Платёжный сервис сейчас не отвечает. Попробуйте ещё раз через минуту.";
+    case 503: return "Сервис временно недоступен — идут технические работы. Попробуйте позже.";
+    default: return detail || "Что-то пошло не так (ошибка " + status + "). Попробуйте ещё раз.";
+  }
+}
+
+async function api(path, method, data) {
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: data ? { "Content-Type": "application/json" } : {},
+      body: data ? JSON.stringify(data) : undefined,
+    });
+  } catch (e) {
+    throw new ApiError(0, "Нет соединения с интернетом. Проверьте сеть и попробуйте снова.");
+  }
+  let json = {};
+  try { json = await res.json(); } catch (e) {}
+  if (!res.ok) throw new ApiError(res.status, typeof json.detail === "string" ? json.detail : "", res.headers.get("Retry-After"));
+  return json;
+}
+
+// ---------- Способы оплаты ----------
 const methodNames = { antilopay_sbp: "СБП (Antilopay)", freekassa_sbp: "СБП (FreeKassa)" };
 
 async function loadMethods() {
-try {
-const data = await api("methods", "GET");
-const sel = $("method");
-sel.innerHTML = "";
-(data.methods || []).forEach((m) => {
-const o = document.createElement("option");
-o.value = m.key;
-o.textContent = methodNames[m.key] || m.key;
-sel.appendChild(o);
+  const sel = $("method");
+  try {
+    const data = await api("/api/methods", "GET");
+    const list = Array.isArray(data) ? data : (data.methods || []);
+    sel.innerHTML = "";
+    list.forEach((m) => {
+      const key = typeof m === "string" ? m : m.key;
+      if (!key) return;
+      const o = document.createElement("option");
+      o.value = key;
+      o.textContent = (m && (m.title || m.name)) || methodNames[key] || key;
+      sel.appendChild(o);
+    });
+    if (!sel.options.length) sel.innerHTML = '<option value="">Нет доступных способов</option>';
+  } catch (e) {
+    sel.innerHTML = '<option value="">Не удалось загрузить</option>';
+    show("Не удалось загрузить способы оплаты. " + e.message, "err");
+  }
+}
+
+// ---------- Проверка получателя ----------
+const checked = new Map(); // username -> true/false
+const hint = $("userHint");
+function setHint(text, type) { hint.className = "hint " + (type || ""); hint.textContent = text || ""; }
+
+async function checkRecipient(username) {
+  const key = username.toLowerCase();
+  if (checked.has(key)) return checked.get(key);
+  let exists;
+  try {
+    const r = await api("/api/check-recipient", "POST", { username });
+    exists = r.exists !== false && r.ok !== false && r.found !== false;
+  } catch (e) {
+    if (e.status === 404) exists = false;
+    else throw e;
+  }
+  checked.set(key, exists);
+  return exists;
+}
+
+function cleanUsername() { return $("user").value.trim().replace(/^@/, ""); }
+
+$("user").addEventListener("input", () => setHint(""));
+$("user").addEventListener("blur", async () => {
+  const u = cleanUsername();
+  if (!u) return setHint("");
+  if (!USERNAME_RE.test(u)) return setHint("Некорректный username", "err");
+  setHint("Проверяем получателя...", "wait");
+  try {
+    const ok = await checkRecipient(u);
+    if (cleanUsername() !== u) return;
+    setHint(ok ? "Получатель найден ✓" : "Такого пользователя нет в Telegram", ok ? "ok" : "err");
+  } catch (e) {
+    if (cleanUsername() === u) setHint(e.message, "err");
+  }
 });
-if (!sel.options.length) sel.innerHTML = '<option value="">Нет доступных способов</option>';
-} catch (e) {
-$("method").innerHTML = '<option value="">Не удалось загрузить</option>';
-}
-}
 
 document.querySelectorAll(".quick button").forEach((b) => {
-b.onclick = () => { $("qty").value = b.dataset.q; };
+  b.onclick = () => { $("qty").value = b.dataset.q; };
 });
 
+// ---------- Создание заказа ----------
+function isSafeUrl(u) {
+  try { const x = new URL(u); return x.protocol === "https:" || x.protocol === "http:"; } catch (e) { return false; }
+}
+
+let redirectTimer = null;
+
 $("pay").onclick = async () => {
-clearMsg();
-const username = $("user").value.trim().replace(/^@/, "");
-const qty = parseInt($("qty").value, 10);
-const method = $("method").value;
+  clearMsg();
+  if (redirectTimer) { clearInterval(redirectTimer); redirectTimer = null; }
+  const username = cleanUsername();
+  const qty = parseInt($("qty").value, 10);
+  const method = $("method").value;
 
-if (!/^[A-Za-z0-9_]{4,32}$/.test(username)) return show("Введите корректный username", "err");
-if (!(qty >= 50 && qty <= 10000)) return show("Количество должно быть от 50 до 10000", "err");
-if (!method) return show("Выберите способ оплаты", "err");
+  if (!USERNAME_RE.test(username)) return show("Введите корректный username", "err");
+  if (!(qty >= 50 && qty <= 10000)) return show("Количество должно быть от 50 до 10000", "err");
+  if (!method) return show("Выберите способ оплаты", "err");
 
-$("pay").disabled = true;
-try {
-show("Проверяем получателя...", "info");
-const chk = await api("check", "POST", { username });
-if (!chk.exists) { show("Такого пользователя нет в Telegram", "err"); return; }
+  $("pay").disabled = true;
+  let keepDisabled = false;
+  try {
+    show("Проверяем получателя...", "info");
+    const exists = await checkRecipient(username);
+    if (!exists) {
+      setHint("Такого пользователя нет в Telegram", "err");
+      show("Такого пользователя нет в Telegram. Проверьте username.", "err");
+      return;
+    }
+    setHint("Получатель найден ✓", "ok");
 
-show("Создаём заказ...", "info");
-const order = await api("order", "POST", { recipient: username, quantity: qty, method_key: method });
+    show("Создаём заказ...", "info");
+    const order = await api("/api/order", "POST", { recipient: username, quantity: qty, method_key: method });
 
-if (!order.payment_url) {
-show("Этому получателю сейчас нельзя отправить звёзды. Напишите в поддержку.", "err");
-return;
-}
-localStorage.setItem("faiti_order", order.order_id);
-let text = "Заказ создан на сумму " + order.amount_rub + " ₽. Переходим к оплате...";
-if (order.review_after_payment) text += " После оплаты заказ проверит администратор, звёзды придут после одобрения.";
-show(text, "ok");
-setTimeout(() => { window.location.href = order.payment_url; }, order.review_after_payment ? 3500 : 1200);
-} catch (e) {
-show(e.message, "err");
-} finally {
-$("pay").disabled = false;
-}
+    if (order.status === "rejected") {
+      show("Не удалось создать заказ: он отклонён." + (order.detail ? " " + order.detail : ""), "err", true);
+      return;
+    }
+    if (!order.payment_url || !isSafeUrl(order.payment_url)) {
+      show("Не удалось получить ссылку на оплату.", "err", true);
+      return;
+    }
+    if (order.order_id) localStorage.setItem("faiti_order", order.order_id);
+
+    const sum = order.amount_rub != null ? " на сумму " + order.amount_rub + " ₽" : "";
+    keepDisabled = true;
+    if (order.review_after_payment === true) {
+      startRedirect(order.payment_url, 8,
+        "⚠️ Внимание: после оплаты заказ проверит администратор. Звёзды придут после одобрения. Заказ создан" + sum + ".", "warn");
+    } else {
+      startRedirect(order.payment_url, 1, "Заказ создан" + sum + ". Переходим к оплате...", "ok");
+    }
+  } catch (e) {
+    show(e.message, "err", e.status === 502 || e.status === 503);
+  } finally {
+    if (!keepDisabled) $("pay").disabled = false;
+  }
 };
 
+function startRedirect(url, seconds, text, type) {
+  let left = seconds;
+  const render = () => {
+    show(text, type);
+    if (seconds > 1) {
+      msg.append(document.createElement("br"));
+      const a = document.createElement("a");
+      a.href = url;
+      a.textContent = "Перейти к оплате сейчас" + (left > 0 ? " (автоматически через " + left + " сек.)" : "");
+      msg.append(a);
+    }
+  };
+  render();
+  redirectTimer = setInterval(() => {
+    left -= 1;
+    if (left <= 0) { clearInterval(redirectTimer); redirectTimer = null; window.location.href = url; return; }
+    render();
+  }, 1000);
+}
+
+// ---------- Статус заказа ----------
 const labels = {
-awaiting_payment: "Ждём оплату",
-processing: "Оплата получена, отправляем звёзды...",
-held_for_review: "Оплата получена, заказ на проверке у администратора",
-completed: "Готово! Звёзды отправлены.",
-rejected: "Заказ отклонён. Если вы платили, напишите в поддержку для возврата.",
-expired: "Время оплаты истекло. Создайте новый заказ.",
+  awaiting_payment: "Ждём оплату",
+  processing: "Оплата получена, отправляем звёзды...",
+  held_for_review: "Оплата получена, заказ на проверке у администратора",
+  completed: "Готово! Звёзды отправлены.",
+  rejected: "Заказ отклонён.",
+  expired: "Время оплаты истекло. Создайте новый заказ.",
 };
 const finals = ["completed", "rejected", "expired"];
 
-async function pollStatus(id) {
-$("statusCard").style.display = "block";
-async function tick() {
-try {
-const s = await api("status", "GET", null, "&id=" + encodeURIComponent(id));
-$("statusText").textContent = labels[s.status] || "Обрабатываем заказ...";
-if (finals.includes(s.status)) { localStorage.removeItem("faiti_order"); return; }
-} catch (e) {
-$("statusText").textContent = "Не удалось проверить статус, пробуем снова...";
-}
-setTimeout(tick, 8000);
-}
-tick();
+function pollStatus(id) {
+  $("statusCard").style.display = "block";
+  $("statusOrder").textContent = "Заказ № " + id;
+  const text = $("statusText");
+  const extra = $("statusExtra");
+
+  async function tick() {
+    let delay = POLL_MS;
+    try {
+      const s = await api("/api/order/" + encodeURIComponent(id), "GET");
+      text.className = "";
+      text.textContent = labels[s.status] || "Обрабатываем заказ...";
+      extra.textContent = "";
+      if (!finals.includes(s.status) && (s.status === "held_for_review" || s.review_after_payment === true)) {
+        const w = document.createElement("div");
+        w.className = "msg warn";
+        w.textContent = "Заказ проверит администратор — звёзды придут после одобрения.";
+        extra.append(w);
+      }
+      if (s.status === "rejected") {
+        text.className = "err";
+        const e = document.createElement("div");
+        e.className = "msg err";
+        e.append("Заказ отклонён." + (s.detail ? " " + s.detail : "") + " Если вы уже оплатили, ");
+        e.append(supportNode("напишите в поддержку для возврата и укажите номер заказа"));
+        extra.append(e);
+      }
+      if (s.status === "completed") text.className = "ok";
+      if (finals.includes(s.status)) { localStorage.removeItem("faiti_order"); finish(); return; }
+    } catch (e) {
+      if (e.status === 404) {
+        text.className = "err";
+        text.textContent = "Заказ не найден.";
+        localStorage.removeItem("faiti_order");
+        finish();
+        return;
+      }
+      if (e.status === 400) {
+        text.className = "err";
+        text.textContent = e.message;
+        localStorage.removeItem("faiti_order");
+        finish();
+        return;
+      }
+      text.className = "err";
+      text.textContent = e.message + " Проверяем снова...";
+      if (e.status === 429 || e.status === 502 || e.status === 503) delay = POLL_SLOW_MS;
+    }
+    setTimeout(tick, delay);
+  }
+
+  function finish() {
+    const b = document.createElement("button");
+    b.className = "link-btn";
+    b.type = "button";
+    b.textContent = "Создать новый заказ";
+    b.onclick = () => { $("statusCard").style.display = "none"; $("form").scrollIntoView({ behavior: "smooth" }); };
+    extra.append(b);
+  }
+
+  tick();
 }
 
 loadMethods();
