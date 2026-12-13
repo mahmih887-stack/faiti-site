@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Faiti Stars — купить звёзды Telegram</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#1d2a44;line-height:1.5;min-height:100vh;background:linear-gradient(180deg,#cfdcec 0%,#eaf1f8 45%,#ffffff 100%)}
+.wrap{max-width:620px;margin:0 auto;padding:0 18px 50px}
+.hero{text-align:center;padding:36px 0 18px}
+.hero img{max-width:100%;width:340px;border-radius:24px;box-shadow:0 10px 30px rgba(40,70,120,.25)}
+.hero h1{margin-top:18px;font-size:30px}
+.hero p{color:#4d6082;margin-top:6px}
+.banner{width:100%;border-radius:20px;margin:14px 0;display:block}
+.card{background:#fff;border-radius:22px;padding:24px;box-shadow:0 8px 26px rgba(40,70,120,.15)}
+label{display:block;font-weight:600;margin:16px 0 6px}
+input,select{width:100%;padding:14px;border:2px solid #d5e0ee;border-radius:14px;font-size:17px;background:#f7faff;color:#1d2a44}
+input:focus,select:focus{outline:none;border-color:#f5a300}
+.quick{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.quick button{flex:1;min-width:70px;padding:10px;border:2px solid #d5e0ee;border-radius:12px;background:#fff;font-size:15px;cursor:pointer;color:#1d2a44}
+.quick button:hover{border-color:#f5a300}
+.btn{width:100%;margin-top:22px;padding:17px;border:none;border-radius:16px;font-size:19px;font-weight:700;color:#3a2600;cursor:pointer;background:linear-gradient(135deg,#ffd34d,#ff9f0a)}
+.btn:disabled{opacity:.55;cursor:default}
+.msg{margin-top:16px;padding:14px;border-radius:14px;font-size:15px;display:none}
+.msg.err{display:block;background:#ffe9e7;color:#9c2a1f}
+.msg.ok{display:block;background:#e6f6ea;color:#1c6b32}
+.msg.info{display:block;background:#e8f0fb;color:#24477d}
+.small{font-size:13px;color:#6b7c9a;margin-top:6px}
+.status{margin-top:20px;text-align:center}
+.status a{color:#24477d}
+footer{text-align:center;color:#6b7c9a;font-size:13px;margin-top:30px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<div class="hero">
+<img src="logo.jpg" alt="Faiti Stars" onerror="this.style.display='none'">
+<h1>Купить Stars</h1>
+<p>Оплата по СБП, звёзды приходят автоматически</p>
+</div>
+<img class="banner" src="banner.jpg" alt="" onerror="this.style.display='none'">
+
+<div class="card" id="form">
+<label for="user">Username получателя в Telegram</label>
+<input id="user" placeholder="@username" autocomplete="off">
+<div class="small">Только латиница, цифры и «_», от 4 до 32 символов</div>
+
+<label for="qty">Количество звёзд (от 50 до 10000)</label>
+<input id="qty" type="number" min="50" max="10000" value="100">
+<div class="quick">
+<button type="button" data-q="50">50</button>
+<button type="button" data-q="100">100</button>
+<button type="button" data-q="500">500</button>
+<button type="button" data-q="1000">1000</button>
+</div>
+
+<label for="method">Способ оплаты</label>
+<select id="method"><option value="">Загрузка...</option></select>
+
+<button class="btn" id="pay">Перейти к оплате</button>
+<div class="msg" id="msg"></div>
+</div>
+
+<div class="card status" id="statusCard" style="display:none;margin-top:18px">
+<div id="statusText">Проверяем оплату...</div>
+</div>
+
+<footer>Faiti Stars — независимый сервис, не связан с компанией Telegram.</footer>
+</div>
+
+<script>
+const API = "/.netlify/functions/api";
+const $ = (id) => document.getElementById(id);
+const msg = $("msg");
+
+function show(text, type) { msg.className = "msg " + type; msg.textContent = text; }
+function clearMsg() { msg.className = "msg"; msg.textContent = ""; }
+
+async function api(action, method, data, extra) {
+const url = API + "?action=" + action + (extra || "");
+const res = await fetch(url, {
+method,
+headers: { "Content-Type": "application/json" },
+body: data ? JSON.stringify(data) : undefined,
+});
+let json = {};
+try { json = await res.json(); } catch (e) {}
+if (!res.ok) throw new Error(json.detail || "Ошибка " + res.status);
+return json;
+}
+
+const methodNames = { antilopay_sbp: "СБП (Antilopay)", freekassa_sbp: "СБП (FreeKassa)" };
+
+async function loadMethods() {
+try {
+const data = await api("methods", "GET");
+const sel = $("method");
+sel.innerHTML = "";
+(data.methods || []).forEach((m) => {
+const o = document.createElement("option");
+o.value = m.key;
+o.textContent = methodNames[m.key] || m.key;
+sel.appendChild(o);
+});
+if (!sel.options.length) sel.innerHTML = '<option value="">Нет доступных способов</option>';
+} catch (e) {
+$("method").innerHTML = '<option value="">Не удалось загрузить</option>';
+}
+}
+
+document.querySelectorAll(".quick button").forEach((b) => {
+b.onclick = () => { $("qty").value = b.dataset.q; };
+});
+
+$("pay").onclick = async () => {
+clearMsg();
+const username = $("user").value.trim().replace(/^@/, "");
+const qty = parseInt($("qty").value, 10);
+const method = $("method").value;
+
+if (!/^[A-Za-z0-9_]{4,32}$/.test(username)) return show("Введите корректный username", "err");
+if (!(qty >= 50 && qty <= 10000)) return show("Количество должно быть от 50 до 10000", "err");
+if (!method) return show("Выберите способ оплаты", "err");
+
+$("pay").disabled = true;
+try {
+show("Проверяем получателя...", "info");
+const chk = await api("check", "POST", { username });
+if (!chk.exists) { show("Такого пользователя нет в Telegram", "err"); return; }
+
+show("Создаём заказ...", "info");
+const order = await api("order", "POST", { recipient: username, quantity: qty, method_key: method });
+
+if (!order.payment_url) {
+show("Этому получателю сейчас нельзя отправить звёзды. Напишите в поддержку.", "err");
+return;
+}
+localStorage.setItem("faiti_order", order.order_id);
+let text = "Заказ создан на сумму " + order.amount_rub + " ₽. Переходим к оплате...";
+if (order.review_after_payment) text += " После оплаты заказ проверит администратор, звёзды придут после одобрения.";
+show(text, "ok");
+setTimeout(() => { window.location.href = order.payment_url; }, order.review_after_payment ? 3500 : 1200);
+} catch (e) {
+show(e.message, "err");
+} finally {
+$("pay").disabled = false;
+}
+};
+
+const labels = {
+awaiting_payment: "Ждём оплату",
+processing: "Оплата получена, отправляем звёзды...",
+held_for_review: "Оплата получена, заказ на проверке у администратора",
+completed: "Готово! Звёзды отправлены.",
+rejected: "Заказ отклонён. Если вы платили, напишите в поддержку для возврата.",
+expired: "Время оплаты истекло. Создайте новый заказ.",
+};
+const finals = ["completed", "rejected", "expired"];
+
+async function pollStatus(id) {
+$("statusCard").style.display = "block";
+async function tick() {
+try {
+const s = await api("status", "GET", null, "&id=" + encodeURIComponent(id));
+$("statusText").textContent = labels[s.status] || "Обрабатываем заказ...";
+if (finals.includes(s.status)) { localStorage.removeItem("faiti_order"); return; }
+} catch (e) {
+$("statusText").textContent = "Не удалось проверить статус, пробуем снова...";
+}
+setTimeout(tick, 8000);
+}
+tick();
+}
+
+loadMethods();
+const saved = localStorage.getItem("faiti_order");
+if (saved) pollStatus(saved);
+</script>
+</body>
+</html>
